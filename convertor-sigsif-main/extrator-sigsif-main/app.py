@@ -3,31 +3,16 @@
 # Finalidade: extração, organização e exportação de informações para Excel.
 # Aplicação: https://habilitados-pais.streamlit.app/
 
-# Bibliotecas padrão do Python: execução assíncrona, caminhos de arquivos,
-# expressões regulares, arquivos temporários e execução de outros programas.
-import asyncio
+# Bibliotecas padrão do Python.
 import os
 import re
 import tempfile
-import subprocess
-import sys
-from pathlib import Path
 
-# Bibliotecas externas:
-# fitz (PyMuPDF) lê o PDF, pandas monta a tabela, streamlit cria a interface
-# web e playwright controla o navegador que acessa o SIGSIF.
+# Bibliotecas externas.
+# fitz (PyMuPDF) lê o PDF, pandas monta a tabela e streamlit cria a interface.
 import fitz
 import pandas as pd
 import streamlit as st
-from playwright.async_api import async_playwright
-
-
-# Endereço da consulta no SIGSIF e código da área "CARNE" no formulário do site.
-URL_SIGSIF = (
-    "https://sigsif.agricultura.gov.br/"
-    "sigsif_cons/%21ap_exportador_nac_pais_rep_net"
-)
-VALOR_AREA_CARNE = "1"
 
 
 # Limpa um texto: troca sequências de espaços e quebras de linha por um único
@@ -264,377 +249,9 @@ def processar_pagina(page, numero_pagina):
     return registros
 
 
-# Instala o navegador Chromium usado pelo Playwright.
-# O cache do Streamlit evita que a instalação se repita a cada interação.
-@st.cache_resource(show_spinner="Preparando o navegador na primeira execução...")
-def preparar_chromium():
-    # O ambiente hospedado pode não ter o navegador do Playwright instalado.
-    # Esta etapa pode demorar na primeira execução.
-    subprocess.run(
-        [sys.executable, "-m", "playwright", "install", "chromium"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=240
-    )
-    return True
-
-#Carregar lista de países
-
-# Busca no SIGSIF a lista de países disponíveis.
-# O resultado fica em cache por 86400 segundos (24 horas).
-@st.cache_data(ttl=86400, show_spinner="Carregando países disponíveis no SIGSIF...")
-def carregar_paises_sigsif():
-
-    # Função interna assíncrona que abre o site e lê o campo de países.
-    async def consultar_paises():
-
-        async with async_playwright() as p:
-
-            # Abre o navegador em modo invisível (headless).
-            browser = await p.chromium.launch(headless=True)
-
-            try:
-                page = await browser.new_page()
-
-                # Acessa a página de consulta (espera de até 60 segundos).
-                await page.goto(
-                    URL_SIGSIF,
-                    wait_until="domcontentloaded",
-                    timeout=60000
-                )
-
-                # Localiza a caixa de seleção de país.
-                campo_pais = page.locator(
-                    'select[name="p_id_pais"]'
-                )
-
-                await campo_pais.wait_for(
-                    state="visible",
-                    timeout=60000
-                )
-
-                # Aguarda até que a lista tenha sido preenchida com opções.
-                await page.wait_for_function(
-                    """() => {
-                        const campo = document.querySelector(
-                            'select[name="p_id_pais"]'
-                        );
-                        return campo && campo.options.length > 1;
-                    }""",
-                    timeout=60000
-                )
-
-                # Lê o nome e o código de cada país, descartando opções vazias.
-                opcoes = await campo_pais.locator("option").evaluate_all(
-                    """options => options.map(opcao => ({
-                        nome: opcao.textContent.trim(),
-                        valor: opcao.value
-                    })).filter(opcao => opcao.nome && opcao.valor)"""
-                )
-
-                return opcoes
-
-            # Fecha o navegador mesmo que ocorra algum erro.
-            finally:
-                await browser.close()
-
-    # Garante que o navegador está instalado e executa a consulta.
-    preparar_chromium()
-
-    return asyncio.run(consultar_paises())
-
-
-# Acessa o SIGSIF, escolhe o país e a área CARNE, gera o relatório e salva o
-# PDF na pasta informada. Retorna o caminho do arquivo e o nome do país.
-async def baixar_pdf_sigsif(pais_escolhido, diretorio):
-
-    preparar_chromium()
-
-    async with async_playwright() as p:
-
-        browser = await p.chromium.launch(headless=True)
-
-        try:
-            # Cria uma sessão do navegador que permite downloads, com tela
-            # de 1920 x 1080.
-            context = await browser.new_context(
-                accept_downloads=True,
-                viewport={"width": 1920, "height": 1080}
-            )
-
-            page = await context.new_page()
-
-            print("Acessando SIGSIF...")
-
-            await page.goto(
-                URL_SIGSIF,
-                wait_until="domcontentloaded",
-                timeout=60000
-            )
-
-            # Pausa de 5 segundos para a página terminar de carregar.
-            await page.wait_for_timeout(5000)
-
-            # ------------------------------------------
-            # LOCALIZAR PAÍS
-            # ------------------------------------------
-
-            campo_pais = page.locator(
-                'select[name="p_id_pais"]'
-            )
-
-            await campo_pais.wait_for(
-                state="visible",
-                timeout=60000
-            )
-
-            # Conta as opções da lista (o valor não é usado depois).
-            opcoes = campo_pais.locator("option")
-            quantidade_opcoes = await opcoes.count()
-
-            # pais_escolhido é um par (nome, código) vindo da interface.
-            nome_pais, valor_pais = pais_escolhido
-
-            pais_atual = nome_pais
-
-            print(f"País selecionado: {pais_atual}")
-
-            await campo_pais.select_option(value=valor_pais)
-
-            await page.wait_for_timeout(2000)
-
-            # ------------------------------------------
-            # SELECIONAR ÁREA CARNE
-            # ------------------------------------------
-
-            campo_area = page.locator(
-                'select[name="p_id_area"]'
-            )
-
-            await campo_area.wait_for(
-                state="visible",
-                timeout=60000
-            )
-
-            await campo_area.select_option(
-                value=VALOR_AREA_CARNE
-            )
-
-            await page.wait_for_timeout(2000)
-
-            print("Área CARNE selecionada.")
-
-            # ------------------------------------------
-            # PREPARAR CAPTURA DA RESPOSTA PDF
-            # ------------------------------------------
-
-           
-            # ------------------------------------------
-            # MONITORAR RESPOSTAS DO SIGSIF
-            # ------------------------------------------
-
-           
-            respostas_pdf = []
-            diagnosticos_http = []
-
-            # Registra as respostas recebidas do SIGSIF.
-            def registrar_resposta(response):
-
-                respostas_pdf.append(response)
-
-                content_type = response.headers.get(
-                    "content-type", ""
-                )
-
-                content_length = response.headers.get(
-                    "content-length", ""
-                )
-
-                url_sem_parametros = response.url.split("?")[0]
-
-                diagnostico = (
-                    f"Status: {response.status} | "
-                    f"Tipo: {content_type} | "
-                    f"Tamanho: {content_length} | "
-                    f"URL: {url_sem_parametros}"
-                )
-
-                diagnosticos_http.append(diagnostico)
-
-                print("RESPOSTA:", diagnostico)
-
-            context.on("response", registrar_resposta)
-
-
-            # ------------------------------------------
-            # CLICAR EM RELATÓRIO E CAPTURAR NOVA ABA
-            # ------------------------------------------
-
-            botao_relatorio = page.locator(
-                'input[name="consultar"]'
-            )
-
-            await botao_relatorio.wait_for(
-                state="visible",
-                timeout=30000
-            )
-
-            print("Solicitando relatório ao SIGSIF...")
-
-            # Prepara a espera pela nova aba antes de clicar, para não
-            # perder o momento em que ela é aberta.
-            async with page.expect_popup(
-                timeout=60000
-            ) as popup_info:
-
-                await botao_relatorio.click()
-
-            aba_pdf = await popup_info.value
-
-            print("Nova aba aberta!")
-
-            await aba_pdf.wait_for_load_state(
-                "domcontentloaded",
-                timeout=60000
-            )
-
-            await aba_pdf.wait_for_timeout(3000)
-
-            print("URL do relatório:", aba_pdf.url)
-
-            # ------------------------------------------
-            # RECUPERAR CONTEÚDO DO PDF
-            # ------------------------------------------
-
-            conteudo_pdf = None
-
-            # Procura o PDF entre as respostas, começando pela mais recente.
-            for resposta in reversed(respostas_pdf):
-
-                try:
-                    # Só interessam as respostas bem-sucedidas.
-                    if resposta.status != 200:
-                        continue
-
-                    conteudo = await resposta.body()
-
-                    # Arquivos PDF têm a assinatura "%PDF" no início.
-                    if b"%PDF" in conteudo[:2048]:
-
-                        conteudo_pdf = conteudo
-
-                        print("PDF capturado diretamente do navegador!")
-                        print("URL:", resposta.url)
-                        print("Tamanho:", len(conteudo))
-
-                        break
-
-                except Exception as erro:
-                    print("Falha ao ler resposta:", erro)
-
-            # Se nenhum PDF foi encontrado, registra as respostas no log e
-            # interrompe o processo com uma mensagem de erro.
-           
-
-           
-            if conteudo_pdf is None:
-
-                detalhes = "\n".join(
-                    diagnosticos_http[-30:]
-                )
-
-                # Investiga a resposta que recusou o acesso.
-                detalhe_403 = ""
-
-                for resposta in reversed(respostas_pdf):
-
-                    if resposta.status == 403:
-
-                        try:
-                            corpo = await resposta.text()
-
-                            # Retira as tags HTML para facilitar a leitura.
-                            corpo_limpo = re.sub(
-                                r"<[^>]+>",
-                                " ",
-                                corpo
-                            )
-
-                            corpo_limpo = normalizar_texto(
-                                corpo_limpo
-                            )
-
-                            detalhe_403 = (
-                                "\n\nCONTEÚDO DA RESPOSTA HTTP 403:\n"
-                                + corpo_limpo[:2000]
-                            )
-
-                            # Registra também o redirecionamento, se houver.
-                            detalhe_403 += (
-                                "\n\nLOCALIZAÇÃO DO REDIRECIONAMENTO: "
-                                + resposta.headers.get("location", "Não informado")
-                            )
-
-                            break
-
-                        except Exception as erro:
-                            detalhe_403 = (
-                                "\nNão foi possível ler o conteúdo "
-                                "da resposta 403: " + str(erro)
-                            )
-
-                raise Exception(
-                    "O SIGSIF abriu o relatório, mas o servidor "
-                    "não permitiu obter o PDF.\n\n"
-                    "DIAGNÓSTICO DAS RESPOSTAS:\n\n"
-                    + detalhes
-                    + detalhe_403
-                )
-
-            
-            # ------------------------------------------
-            # SALVAR PDF
-            # ------------------------------------------
-
-            # Monta o nome do arquivo, trocando por "-" os caracteres que não
-            # são permitidos em nomes de arquivos.
-            nome_pdf = (
-                "MAPA_"
-                + re.sub(
-                    r'[\\/:*?"<>|]',
-                    "-",
-                    pais_atual
-                )
-                + ".pdf"
-            )
-
-            caminho_pdf = os.path.join(
-                diretorio,
-                nome_pdf
-            )
-
-            # Grava o conteúdo em modo binário ("wb").
-            with open(caminho_pdf, "wb") as arquivo:
-                arquivo.write(conteudo_pdf)
-
-            print("PDF recuperado com sucesso!")
-            print("Arquivo:", caminho_pdf)
-            print(
-                "Tamanho:",
-                round(len(conteudo_pdf) / 1024, 2),
-                "KB"
-            )
-
-            return caminho_pdf, pais_atual
-
-        finally:
-            await browser.close()
-
-
 # Lê o PDF página por página, monta a tabela e gera o arquivo Excel.
 # Retorna a tabela, o caminho do Excel e o nome do arquivo.
-def gerar_excel(caminho_pdf, pais_atual):
+def gerar_excel(caminho_pdf, nome_base):
     todos_registros = []
     with fitz.open(caminho_pdf) as doc:
         total_paginas = len(doc)
@@ -652,8 +269,14 @@ def gerar_excel(caminho_pdf, pais_atual):
     ]
     df = pd.DataFrame(todos_registros, columns=colunas)
     # Salva o Excel na mesma pasta do PDF, em uma aba chamada "Dados".
-    nome_excel = "MAPA_" + re.sub(r'[\\/:*?"<>|]', "-", pais_atual) + "_produtos_autorizados.xlsx"
-    caminho_excel = os.path.join(os.path.dirname(caminho_pdf), nome_excel)
+    nome_base = re.sub(r'[\\/:*?"<>|]', "-", nome_base)
+
+    nome_excel = nome_base + "_produtos_autorizados.xlsx"
+
+    caminho_excel = os.path.join(
+        os.path.dirname(caminho_pdf),
+        nome_excel
+    )
     with pd.ExcelWriter(caminho_excel, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="Dados", index=False)
     return df, caminho_excel, nome_excel
@@ -663,96 +286,110 @@ def gerar_excel(caminho_pdf, pais_atual):
 # INTERFACE DO APLICATIVO (STREAMLIT)
 # ==========================================
 
-# Configura a aba do navegador e exibe o título e a explicação inicial.
-st.set_page_config(page_title="Extrator SIGSIF", page_icon="📊", layout="centered")
-st.title("📊 Extrator SIGSIF")
-st.caption("Consulta de estabelecimentos e produtos autorizados para exportação")
-
-st.markdown(
-    "Selecione o país para consultar o SIGSIF. O sistema baixará o relatório PDF, "
-    "processará os registros e preparará uma planilha Excel para download."
+# Configuração da página.
+st.set_page_config(
+    page_title="Extrator SIGSIF",
+    page_icon="📊",
+    layout="centered"
 )
 
-# Lista de países disponibilizada pelo SIGSIF
-PAISES = [
-    # A lista completa será carregada do SIGSIF
-]
+st.title("📊 Extrator SIGSIF")
 
+st.caption(
+    "Transforme relatórios PDF do SIGSIF em planilhas Excel."
+)
 
-# Carrega os países e cria a caixa de seleção com busca.
-try:
-    lista_paises = carregar_paises_sigsif()
+st.markdown(
+    "Anexe o relatório PDF baixado do SIGSIF. "
+    "O sistema processará os registros e preparará uma planilha Excel para download."
+)
 
-    # Converte cada país em um par (nome, código).
-    paises_formatados = [
-        (pais["nome"], pais["valor"])
-        for pais in lista_paises
-    ]
+# ------------------------------------------
+# ANEXAR ARQUIVO PDF
+# ------------------------------------------
 
-    # Mostra apenas o nome ao usuário; começa sem nenhum país selecionado.
-    pais_escolhido = st.selectbox(
-        "País de destino",
-        options=paises_formatados,
-        index=None,
-        format_func=lambda pais: pais[0],
-        placeholder="Digite para pesquisar um país...",
-        help="Selecione o país conforme cadastrado no SIGSIF."
-    )
+arquivo_pdf = st.file_uploader(
+    "Anexe o relatório PDF",
+    type=["pdf"],
+    help="Selecione o arquivo PDF baixado do SIGSIF."
+)
 
-# Se a lista não puder ser carregada, exibe o erro na tela.
-except Exception as e:
-    st.error(f"Não foi possível carregar os países do SIGSIF: {e}")
-    pais_escolhido = None
+# ------------------------------------------
+# BOTÃO PARA CONVERTER
+# ------------------------------------------
 
-st.info("Área consultada: CARNE")
-
-# Botão principal: fica desabilitado enquanto nenhum país for escolhido.
-# O bloco abaixo só é executado quando o usuário clica nele.
 if st.button(
-    "🔎 Extrair dados e gerar Excel",
+    "📊 Converter para Excel",
     type="primary",
     use_container_width=True,
-    disabled=pais_escolhido is None
+    disabled=arquivo_pdf is None
 ):
-    # Caixa de status que mostra o andamento ao usuário.
-    with st.status("Iniciando extração...", expanded=True) as status:
-        try:
-            st.write("Acessando o SIGSIF e localizando o país...")
 
-            # Pasta temporária: é apagada automaticamente ao final do bloco.
+    with st.status(
+        "Iniciando processamento...",
+        expanded=True
+    ) as status:
+
+        try:
+
+            st.write("Preparando o arquivo PDF...")
+
+            # Cria uma pasta temporária para armazenar os arquivos.
             with tempfile.TemporaryDirectory() as temp_dir:
 
-                # Etapa 1: baixar o PDF.
-                caminho_pdf, pais_atual = asyncio.run(
-                    baixar_pdf_sigsif(pais_escolhido, temp_dir)
+                # Recupera o nome original do PDF, sem a extensão.
+                nome_base = os.path.splitext(
+                    arquivo_pdf.name
+                )[0]
+
+                # Define o caminho temporário do PDF.
+                caminho_pdf = os.path.join(
+                    temp_dir,
+                    arquivo_pdf.name
                 )
 
-                st.write(f"Relatório obtido para: **{pais_atual}**")
+                # Salva o PDF anexado na pasta temporária.
+                with open(caminho_pdf, "wb") as arquivo:
+                    arquivo.write(arquivo_pdf.getvalue())
+
+                st.write("PDF recebido com sucesso.")
+
                 st.write("Transformando o PDF em uma planilha Excel...")
 
-                # Etapa 2: transformar o PDF em Excel.
+                # Processa o PDF e gera o Excel.
                 df, caminho_excel, nome_excel = gerar_excel(
-                    caminho_pdf, pais_atual
+                    caminho_pdf,
+                    nome_base
                 )
 
-                # Etapa 3: avisar se não houver dados ou mostrar o resultado.
+                # Verifica se foram encontrados registros.
                 if df.empty:
+
                     st.warning(
-                        "O PDF foi processado, mas não há registro de informações."
-                    )
-                else:
-                    st.success(
-                        f"Extração concluída: {len(df):,} registros encontrados."
+                        "O PDF foi processado, mas não foram encontrados registros. "
+                        "Verifique se o arquivo corresponde ao formato esperado do SIGSIF."
                     )
 
-                    # Prévia com as 30 primeiras linhas.
-                    st.dataframe(df.head(30), use_container_width=True)
+                else:
+
+                    st.success(
+                        f"Conversão concluída: {len(df):,} registros encontrados."
+                    )
+
+                    # Exibe uma prévia das 30 primeiras linhas.
+                    st.subheader("Prévia dos dados extraídos")
+
+                    st.dataframe(
+                        df.head(30),
+                        use_container_width=True
+                    )
 
                     # Lê o Excel para a memória antes que a pasta temporária
                     # seja apagada.
                     with open(caminho_excel, "rb") as f:
                         excel_bytes = f.read()
 
+                    # Disponibiliza o Excel para download.
                     st.download_button(
                         "⬇️ Baixar Excel",
                         data=excel_bytes,
@@ -767,10 +404,10 @@ if st.button(
                     expanded=False
                 )
 
-        # Qualquer erro no processo é exibido ao usuário, com uma orientação.
         except Exception as e:
+
             status.update(
-                label="Não foi possível concluir a extração",
+                label="Não foi possível concluir a conversão",
                 state="error",
                 expanded=True
             )
@@ -778,8 +415,10 @@ if st.button(
             st.error(str(e))
 
             st.info(
-                "Se o erro persistir, pode ser uma mudança no SIGSIF, "
-                "indisponibilidade do site ou limitação do ambiente de hospedagem."
+                "Verifique se o arquivo anexado é um PDF válido "
+                "e se corresponde ao formato esperado do relatório SIGSIF."
             )
 
-st.caption("Ferramenta de apoio. Confira os dados extraídos antes de utilizá-los em documentos oficiais.")
+st.caption(
+    "Ferramenta de apoio. Confira os dados extraídos antes de utilizá-los em documentos oficiais."
+)
