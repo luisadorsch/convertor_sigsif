@@ -271,7 +271,7 @@ def gerar_excel(caminho_pdf, nome_base):
     # Salva o Excel na mesma pasta do PDF, em uma aba chamada "Dados".
     nome_base = re.sub(r'[\\/:*?"<>|]', "-", nome_base)
 
-    nome_excel = nome_base + "_produtos_autorizados.xlsx"
+    nome_excel = nome_base + "_habilitados_produtos.xlsx"
 
     caminho_excel = os.path.join(
         os.path.dirname(caminho_pdf),
