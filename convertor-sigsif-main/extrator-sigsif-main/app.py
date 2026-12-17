@@ -288,12 +288,12 @@ def gerar_excel(caminho_pdf, nome_base):
 
 # Configuração da página.
 st.set_page_config(
-    page_title="Extrator SIGSIF",
-    page_icon="📊",
+    page_title="Conversor SIGSIF",
+    page_icon="🔃",
     layout="centered"
 )
 
-st.title("📊 Extrator SIGSIF")
+st.title("🔃 Conversor SIGSIF")
 
 st.caption(
     "Transforme relatórios PDF do SIGSIF em planilhas Excel."
